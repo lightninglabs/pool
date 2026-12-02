@@ -44,6 +44,10 @@ const (
 	// maxStreamRecreateAttempts is the maximum number of attempts to
 	// recreate a channel event stream before giving up.
 	maxStreamRecreateAttempts = 3
+
+	// peerConnPollInterval is the interval at which we query the list of
+	// connected peers while waiting for connections to be established.
+	peerConnPollInterval = time.Second
 )
 
 // MatchRejectErr is an error type that is returned from the funding manager if
@@ -1286,8 +1290,8 @@ func (m *Manager) connectToMatchedTrader(ctx context.Context,
 func (m *Manager) waitForPeerConnections(ctx context.Context,
 	peers map[route.Vertex]struct{}, batch *order.Batch) error {
 
-	// First of all, subscribe to new peer events so we certainly don't miss
-	// an update while we look for the already connected peers.
+	// First of all, subscribe to new peer events so we get notified about
+	// new connections while we look for the already connected peers.
 	ctxc, cancel := context.WithCancel(ctx)
 	defer cancel()
 	subscription, err := m.cfg.BaseClient.SubscribePeerEvents(
@@ -1300,27 +1304,43 @@ func (m *Manager) waitForPeerConnections(ctx context.Context,
 	// Query all connected peers. This only returns active peers so once a
 	// node key appears in this list, we can be reasonably sure the
 	// connection is established (flapping peers notwithstanding).
-	resp, err := m.cfg.BaseClient.ListPeers(
-		ctx, &lnrpc.ListPeersRequest{},
+	if err := m.removeConnectedPeers(ctx, peers); err != nil {
+		return err
+	}
+
+	// Great, we're done already, all connections established!
+	if len(peers) == 0 {
+		return nil
+	}
+
+	// Some connection attempts are still ongoing. We read the peer events
+	// in a goroutine so we can also react to the context being canceled
+	// and re-query the list of connected peers while waiting.
+	var (
+		peerEvents = make(chan *lnrpc.PeerEvent)
+		recvErrs   = make(chan error, 1)
 	)
-	if err != nil {
-		return fmt.Errorf("unable to query peers: %v", err)
-	}
+	go func() {
+		for {
+			msg, err := subscription.Recv()
+			if err != nil {
+				recvErrs <- err
+				return
+			}
 
-	// Remove all connected peers from our previously de-duplicated map.
-	for _, peer := range resp.Peers {
-		peerKeyBytes, err := hex.DecodeString(peer.PubKey)
-		if err != nil {
-			return fmt.Errorf("error parsing node key: %v", err)
+			select {
+			case peerEvents <- msg:
+			case <-ctxc.Done():
+				return
+			}
 		}
+	}()
 
-		var peerKey [33]byte
-		copy(peerKey[:], peerKeyBytes)
-		delete(peers, peerKey)
-	}
+	// We don't want to rely on the peer events alone, so we also
+	// periodically query the list of connected peers.
+	ticker := time.NewTicker(peerConnPollInterval)
+	defer ticker.Stop()
 
-	// Some connection attempts are still ongoing, let's now wait for peer
-	// events or the cancellation of the context.
 	for {
 		// Great, we're done now, all connections established!
 		if len(peers) == 0 {
@@ -1343,12 +1363,26 @@ func (m *Manager) waitForPeerConnections(ctx context.Context,
 		case <-m.quit:
 			return nil
 
-		default:
-		}
+		case msg := <-peerEvents:
+			// We're only interested in online events, skip
+			// everything else.
+			if msg.Type != lnrpc.PeerEvent_PEER_ONLINE {
+				continue
+			}
 
-		// Block on reading the next peer event now.
-		msg, err := subscription.Recv()
-		if err != nil {
+			// Great, a new peer is online, let's remove it from the
+			// wait list now.
+			peerKeyBytes, err := hex.DecodeString(msg.PubKey)
+			if err != nil {
+				return fmt.Errorf("error parsing node key: %v",
+					err)
+			}
+
+			var peerKey [33]byte
+			copy(peerKey[:], peerKeyBytes)
+			delete(peers, peerKey)
+
+		case err := <-recvErrs:
 			// We must inspect the gprc status to uncover the
 			// actual error.
 			st, ok := status.FromError(err)
@@ -1357,9 +1391,9 @@ func (m *Manager) waitForPeerConnections(ctx context.Context,
 					"%v", err)
 			}
 
-			// We've run into the timeout. Let the code above return
-			// the error, we should now run into the ctx.Done()
-			// case.
+			// The subscription was canceled or timed out. We keep
+			// polling the connected peers until we either find
+			// them all or run into the ctx.Done() case above.
 			switch st.Code() {
 			case codes.Canceled, codes.DeadlineExceeded:
 				continue
@@ -1368,16 +1402,29 @@ func (m *Manager) waitForPeerConnections(ctx context.Context,
 				return fmt.Errorf("error reading peer events, "+
 					"unhandled status: %v", err)
 			}
-		}
 
-		// We're only interested in online events, skip everything else.
-		if msg.Type != lnrpc.PeerEvent_PEER_ONLINE {
-			continue
+		case <-ticker.C:
+			err := m.removeConnectedPeers(ctx, peers)
+			if err != nil {
+				log.Warnf("Unable to query connected peers: %v",
+					err)
+			}
 		}
+	}
+}
 
-		// Great, a new peer is online, let's remove it from the wait
-		// list now.
-		peerKeyBytes, err := hex.DecodeString(msg.PubKey)
+// removeConnectedPeers queries the peers the connected lnd currently has an
+// active connection to and removes them from the given map.
+func (m *Manager) removeConnectedPeers(ctx context.Context,
+	peers map[route.Vertex]struct{}) error {
+
+	resp, err := m.cfg.BaseClient.ListPeers(ctx, &lnrpc.ListPeersRequest{})
+	if err != nil {
+		return fmt.Errorf("unable to query peers: %v", err)
+	}
+
+	for _, peer := range resp.Peers {
+		peerKeyBytes, err := hex.DecodeString(peer.PubKey)
 		if err != nil {
 			return fmt.Errorf("error parsing node key: %v", err)
 		}
@@ -1386,6 +1433,8 @@ func (m *Manager) waitForPeerConnections(ctx context.Context,
 		copy(peerKey[:], peerKeyBytes)
 		delete(peers, peerKey)
 	}
+
+	return nil
 }
 
 // rejectDuplicateChannels gathers a list of matched orders that should be

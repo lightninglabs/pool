@@ -8,6 +8,7 @@ import (
 	"io/ioutil"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,6 +129,7 @@ type fundingBaseClientMock struct {
 	lightningClient *test.MockLightning
 	fundingShims    map[[32]byte]*lnrpc.ChanPointShim
 
+	peerListMtx   sync.Mutex
 	peerList      map[route.Vertex]string
 	peerEvents    chan *lnrpc.PeerEvent
 	channelEvents chan *lnrpc.ChannelEventUpdate
@@ -211,6 +213,9 @@ func (m *fundingBaseClientMock) SubscribeChannelEvents(ctx context.Context,
 func (m *fundingBaseClientMock) ListPeers(_ context.Context,
 	_ *lnrpc.ListPeersRequest,
 	_ ...grpc.CallOption) (*lnrpc.ListPeersResponse, error) {
+
+	m.peerListMtx.Lock()
+	defer m.peerListMtx.Unlock()
 
 	resp := &lnrpc.ListPeersResponse{}
 	for nodeKey, addr := range m.peerList {
@@ -797,6 +802,40 @@ func TestWaitForPeerConnections(t *testing.T) {
 	err = h.mgr.waitForPeerConnections(ctxt, expectedConnections, fakeBatch)
 	require.Error(t, err)
 	require.Equal(t, expectedErr, err)
+}
+
+// TestWaitForPeerConnectionsNoEvent makes sure that a peer connection is also
+// detected if no peer event is received for it.
+func TestWaitForPeerConnectionsNoEvent(t *testing.T) {
+	h := newManagerHarness(t)
+	defer h.stop()
+
+	// Only the first node is connected when we start waiting.
+	h.baseClientMock.peerList = map[route.Vertex]string{
+		node1Key: "1.1.1.1",
+	}
+
+	// The second node gets connected while we wait, but we never send a
+	// peer event for it.
+	go func() {
+		time.Sleep(testTimeout)
+
+		h.baseClientMock.peerListMtx.Lock()
+		h.baseClientMock.peerList[node2Key] = "2.2.2.2"
+		h.baseClientMock.peerListMtx.Unlock()
+	}()
+
+	ctxt, cancel := context.WithTimeout(
+		context.Background(), 5*peerConnPollInterval,
+	)
+	defer cancel()
+	expectedConnections := map[route.Vertex]struct{}{
+		node1Key: {},
+		node2Key: {},
+	}
+	err := h.mgr.waitForPeerConnections(ctxt, expectedConnections, nil)
+	require.NoError(t, err)
+	require.Empty(t, expectedConnections)
 }
 
 // TestOfferSidecarValidation checks the validation logic in the sidecar
