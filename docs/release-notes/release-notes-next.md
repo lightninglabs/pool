@@ -19,6 +19,11 @@
   version at the time of the executed batch rather than always assuming
   P2WSH, so estimates are correct for Taproot accounts (#532, closes #431).
 
+* Make waiting for peer connections during batch preparation more robust. In
+  addition to listening for peer events, the funding manager now periodically
+  queries the list of connected peers, so a connection that shows up without
+  an event is no longer missed (#537).
+
 ## Breaking Changes
 
 * Migrate exported Bitcoin types and dependencies to the btcd v2 modules.
